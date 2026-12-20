@@ -1,0 +1,9 @@
+.DS_Store
+Thumbs.db
+desktop.ini
+*.zip
+node_modules/
+.nyc_output/
+coverage/
+.idea/
+.vscode/

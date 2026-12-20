@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "北大教学网播放器自动恢复",
+  "version": "1.0.0",
+  "description": "检测教学网 HLS 播放器停止加载、缓冲耗尽等异常，并分级自动恢复。",
+  "content_scripts": [
+    {
+      "matches": ["https://onlineroomse.pku.edu.cn/player*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    }
+  ]
+}
