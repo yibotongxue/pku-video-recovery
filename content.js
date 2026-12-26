@@ -9,12 +9,25 @@
   const CHECK_INTERVAL_MS = 2000;
   const STALL_AFTER_MS = 9000;
   const ACTION_COOLDOWN_MS = 15000;
+  const ACTIVE_REQUEST_STALE_MS = 25000;
+  const PREFETCH_AHEAD_SECONDS = 600;
+  const PREFETCH_MAX_BYTES = 200 * 1024 * 1024;
   const players = new Set();
   const videoStates = new WeakMap();
   const sourceBuffers = new WeakMap();
   const mediaSourceByUrl = new Map();
+  const requestUrls = new WeakMap();
+  const activeMediaRequests = new Map();
+  const prefetchedSegments = new Map();
   let toastTimer = null;
   let recoveryInProgressUntil = 0;
+  let playlistCache = null;
+  let prefetchBusy = false;
+  let prefetchInFlight = null;
+  let prefetchedBytes = 0;
+  let lastPrefetchError = null;
+  let prefetchFailureCount = 0;
+  let prefetchRetryAfter = 0;
 
   function log(...args) {
     console.log(PREFIX, ...args);
@@ -126,6 +139,149 @@
       if (object instanceof mediaSourceClass) mediaSourceByUrl.set(url, object);
       return url;
     };
+  }
+
+  function hookMediaRequests() {
+    const originalOpen = XMLHttpRequest.prototype.open;
+    const originalSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url, ...args) {
+      requestUrls.set(this, { method, url: String(url) });
+      return originalOpen.call(this, method, url, ...args);
+    };
+    XMLHttpRequest.prototype.send = function (...args) {
+      const requestUrl = requestUrls.get(this)?.url || '';
+      if (!/segment_\d+\.ts(?:$|\?)/.test(requestUrl)) {
+        return originalSend.apply(this, args);
+      }
+      const now = Date.now();
+      const request = {
+        url: requestUrl,
+        startedAt: now,
+        lastProgress: now,
+        loaded: 0,
+        total: 0
+      };
+      activeMediaRequests.set(this, request);
+      this.addEventListener('progress', event => {
+        request.lastProgress = Date.now();
+        request.loaded = event.loaded || 0;
+        request.total = event.total || 0;
+      });
+      this.addEventListener('readystatechange', () => {
+        if (this.readyState === 2) request.lastProgress = Date.now();
+      });
+      this.addEventListener('loadend', () => {
+        activeMediaRequests.delete(this);
+      }, { once: true });
+      try {
+        return originalSend.apply(this, args);
+      } catch (error) {
+        activeMediaRequests.delete(this);
+        throw error;
+      }
+    };
+  }
+
+  function getActiveMediaRequest() {
+    let latest = null;
+    for (const request of activeMediaRequests.values()) {
+      if (!latest || request.lastProgress > latest.lastProgress) latest = request;
+    }
+    return latest;
+  }
+
+  async function getPlaylist() {
+    const player = getPublicPlayer();
+    const url = player?.playervars?.url;
+    if (!url || !/\.m3u8(?:$|\?)/.test(url)) return null;
+    if (playlistCache?.url === url) return playlistCache;
+
+    const response = await fetch(url, { credentials: 'include' });
+    if (!response.ok) throw new Error(`播放列表请求失败：HTTP ${response.status}`);
+    const text = await response.text();
+    if (!text.startsWith('#EXTM3U')) throw new Error('播放列表格式无效');
+    if (!text.includes('#EXT-X-ENDLIST')) {
+      playlistCache = { url, live: true, fragments: [] };
+      return playlistCache;
+    }
+
+    const fragments = [];
+    let start = 0;
+    let duration = 0;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.startsWith('#EXTINF:')) {
+        duration = Number.parseFloat(line.slice(8));
+      } else if (line && !line.startsWith('#')) {
+        const fragmentUrl = new URL(line, url).href;
+        if (/segment_\d+\.ts(?:$|\?)/.test(fragmentUrl)) {
+          fragments.push({ url: fragmentUrl, start, duration });
+        }
+        start += Number.isFinite(duration) ? duration : 0;
+        duration = 0;
+      }
+    }
+    playlistCache = { url, live: false, fragments };
+    return playlistCache;
+  }
+
+  async function maybePrefetch(video) {
+    if (!video || !video.paused || video.ended || video.seeking || prefetchBusy) return;
+    if (Date.now() < prefetchRetryAfter || navigator.connection?.saveData) return;
+    if (bufferAhead(video) >= PREFETCH_AHEAD_SECONDS) return;
+    if (prefetchedBytes >= PREFETCH_MAX_BYTES) return;
+    if (getActiveMediaRequest()) return;
+
+    prefetchBusy = true;
+    try {
+      const playlist = await getPlaylist();
+      if (!playlist || playlist.live || !playlist.fragments.length) return;
+      if (!video.paused || video.seeking || getActiveMediaRequest()) return;
+
+      const bufferEnd = video.buffered.length ?
+        video.buffered.end(video.buffered.length - 1) : video.currentTime;
+      const startAt = Math.max(bufferEnd, video.currentTime - 0.5);
+      const endAt = video.currentTime + PREFETCH_AHEAD_SECONDS;
+      const target = playlist.fragments.find(fragment =>
+        fragment.start >= startAt - 0.5 &&
+        fragment.start < endAt &&
+        !prefetchedSegments.has(fragment.url)
+      );
+      if (!target) return;
+
+      prefetchInFlight = target.url;
+      const started = performance.now();
+      const response = await fetch(target.url, {
+        credentials: 'include',
+        cache: 'force-cache'
+      });
+      if (!response.ok) throw new Error(`分片预取失败：HTTP ${response.status}`);
+      const body = await response.arrayBuffer();
+      const elapsed = Math.round(performance.now() - started);
+      prefetchedSegments.set(target.url, {
+        bytes: body.byteLength,
+        elapsed,
+        completedAt: Date.now()
+      });
+      prefetchedBytes += body.byteLength;
+      lastPrefetchError = null;
+      prefetchFailureCount = 0;
+      prefetchRetryAfter = 0;
+      log('暂停预取完成', target.url.split('/').pop(), {
+        bytes: body.byteLength,
+        elapsed,
+        totalPrefetched: prefetchedSegments.size
+      });
+    } catch (error) {
+      lastPrefetchError = String(error);
+      prefetchFailureCount += 1;
+      const delay = Math.min(60000, 5000 * 2 ** (prefetchFailureCount - 1));
+      prefetchRetryAfter = Date.now() + delay;
+      warn(`暂停预取暂时失败，${Math.round(delay / 1000)} 秒后重试`, error);
+    } finally {
+      prefetchBusy = false;
+      prefetchInFlight = null;
+    }
   }
 
   function isHlsInstance(value) {
@@ -426,23 +582,49 @@
         continue;
       }
 
+      const activeRequest = getActiveMediaRequest();
+      if (activeRequest && now - activeRequest.lastProgress < ACTIVE_REQUEST_STALE_MS) {
+        state.lastProgress = now;
+        continue;
+      }
       if (now - state.lastProgress < STALL_AFTER_MS) continue;
       if (now - state.lastAction < ACTION_COOLDOWN_MS) continue;
       recover(video);
     }
+    maybePrefetch(document.querySelector('video'));
   }
 
   const guard = {
     recover(video = document.querySelector('video')) {
       if (video) recover(video, true);
     },
+    prefetch(video = document.querySelector('video')) {
+      if (video) return maybePrefetch(video);
+      return undefined;
+    },
     getHls(video = document.querySelector('video')) {
       return video ? findHls(video) : null;
     },
     debug(video = document.querySelector('video')) {
       const hls = video ? findHls(video) : null;
+      const activeRequest = getActiveMediaRequest();
       return {
         publicApiFound: Boolean(getPublicPlayer()),
+        activeDownload: activeRequest ? {
+          name: activeRequest.url.split('/').pop(),
+          loaded: activeRequest.loaded,
+          total: activeRequest.total,
+          idleMs: Date.now() - activeRequest.lastProgress
+        } : null,
+        prefetch: {
+          targetAheadSeconds: PREFETCH_AHEAD_SECONDS,
+          busy: prefetchBusy,
+          inFlight: prefetchInFlight ? prefetchInFlight.split('/').pop() : null,
+          completedCount: prefetchedSegments.size,
+          completedBytes: prefetchedBytes,
+          retryAfterMs: Math.max(0, prefetchRetryAfter - Date.now()),
+          lastError: lastPrefetchError
+        },
         playerCount: players.size,
         players: Array.from(players).map(player => ({
           constructor: player.constructor?.name,
@@ -484,6 +666,7 @@
   hookPlayerConstructor('CmcMediaPlayer');
   hookPlayerConstructor('CmcPlayer');
   hookMediaSource();
+  hookMediaRequests();
 
   const observer = new MutationObserver(() => {
     for (const video of document.querySelectorAll('video')) attach(video);
